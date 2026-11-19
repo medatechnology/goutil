@@ -88,3 +88,6 @@ func (m MedaError) String() string {
 func (m MedaError) Pretty() string {
 	return fmt.Sprintf("Code:%d\nMessage:%s\nResponse:%s\nData:%v\n", m.Code, m.Message, m.ResponseString, m.Data)
 }
+
+// Unwrap preserves the original error for errors.Is and errors.As.
+func (m MedaError) Unwrap() error { return m.Err }

@@ -451,3 +451,31 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+## Cache and configuration safety
+
+`medattlmap.NewTTLMap(ttl, tick)` keeps its existing signature. For bounded
+process-local caching, use `NewTTLMapWithOptions(ttl, tick, WithMaxEntries(1000))`.
+Updates, expiry, reads, and Touch are synchronized; Stop is idempotent and waits
+for cleanup shutdown. Map returns a snapshot of live **values**, and Len excludes
+expired entries. Mutable cached values are still owned by the caller. A zero item
+TTL uses the default; a negative item TTL removes that key. Invalid constructor
+intervals use the package defaults. `WithClock` supports deterministic tests.
+
+Capacity remains unlimited unless explicitly configured. Bounded caches evict the
+earliest-expiring entry when full. This cache has no durability or cross-process
+coordination: do not use it as an authoritative session, revocation, rate-limit,
+idempotency, or job store.
+
+`utils.RequireEnvString` rejects unset/blank required values. The new
+`GetEnvIntStrict`, `GetEnvBoolStrict`, and `GetEnvDurationStrict` return
+`(value, error)`: only an unset variable uses the fallback. Explicit empty or
+malformed values fail, and errors identify the key without echoing its value.
+Existing permissive environment helpers retain their behavior. Callers still
+validate allowed ranges and required driver names.
+
+`medaerror.MedaError` supports `errors.Is` and `errors.As` through Unwrap.
+Constructors do not log automatically. Log unexpected failures once at the
+application boundary with sanitized fields; arbitrary Data, Err, String, and
+Pretty output are not safe to expose to clients or logs.
+
+Validation: `go test -race ./...` and `go vet ./...`.

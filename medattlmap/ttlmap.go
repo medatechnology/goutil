@@ -1,43 +1,5 @@
+// Package medattlmap provides a per-process expiring cache, not a durable store.
 package medattlmap
-
-// This is like the primitive replacement of REDIS. Basically we want to
-// store key-value and automatically expires after X amount of time.
-// It uses ticker that scan all for map for expiration and delete it == NOT EFFICIENT
-// Also uses sync.Map
-
-// Usage
-// ttlMap := NewTTLMap(5 * time.Second) // Items expire after 5 seconds
-
-// Store value
-// ttlMap.Put("key1", "value1")
-
-// Load value before expiration
-// if val, ok := ttlMap.Get("key1"); ok {
-//     println("Loaded:", val.(string)) // Output: Loaded: value1
-// }
-
-// Creating an instance of MyStruct
-// myData := MyStruct{Name: "Example", Value: 42}
-
-// Storing MyStruct in the TTL map
-// ttlMap.Put("key1", myData)
-
-// Load value before expiration
-// if val, ok := ttlMap.Get("key1"); ok {
-// Type casting to (MyStruct)
-// 		fmt.Printf("Loaded: %+v\n", val.(MyStruct)) // Output: Loaded: {Name:Example Value:42}
-// }
-
-// Wait for 6 seconds to let the item expire
-// time.Sleep(6 * time.Second)
-
-// Attempt to load the expired key
-// if _, ok := ttlMap.Get("key1"); !ok {
-//     println("Key not found") // Output: Key not found
-// }
-
-// Close the TTLMap or leave it open, or in main put it in defer!
-// ttlMap.Stop() // Stop the cleanup goroutine when done
 
 import (
 	"sync"
@@ -49,136 +11,165 @@ const (
 	DEFAULT_TTL        time.Duration = 5 * time.Minute
 )
 
-// Value can be anything at this point, can be struct as well...
 type item struct {
 	value      interface{}
-	expiration int64 // Unix MILLISECONDS for expiration (put/get/touch/cleanup all compare in ms)
+	expiration time.Time
+}
+type Option func(*TTLMap)
+
+// WithMaxEntries bounds the cache by evicting the earliest-expiring entry when full.
+// Zero or negative values preserve the legacy unlimited capacity.
+func WithMaxEntries(n int) Option { return func(t *TTLMap) { t.maxEntries = n } }
+
+// WithClock supplies the time source; it must be safe for concurrent calls.
+func WithClock(now func() time.Time) Option {
+	return func(t *TTLMap) {
+		if now != nil {
+			t.now = now
+		}
+	}
 }
 
 type TTLMap struct {
-	m   sync.Map
-	ttl time.Duration
-	// tickerTTL time.Duration
-	ticker *time.Ticker // global checker for all in this map
-	stop   chan struct{}
+	mu         sync.Mutex
+	m          map[string]item
+	ttl        time.Duration
+	maxEntries int
+	now        func() time.Time
+	ticker     *time.Ticker
+	stop       chan struct{}
+	done       chan struct{}
+	stopOnce   sync.Once
 }
 
-// NewTTLMap creates a new TTLMap with the specified time-to-live
-// if called with 0 and 0 then it's set to DEFAULT const above
-// the tickttl is the value for "cron" checked, every tick we will check all
-// the map for expiration
 func NewTTLMap(ttl, tickttl time.Duration) *TTLMap {
-	mandatory := ttl
-	optional := tickttl
-	if tickttl == 0 {
-		optional = DEFAULT_TICKER_TTL
-	}
-	if ttl == 0 {
-		mandatory = DEFAULT_TTL
-	}
-	t := &TTLMap{
-		ttl: mandatory,
-		// tickerTTL: optional,
-		stop:   make(chan struct{}),
-		ticker: time.NewTicker(optional), // Cleanup every second
-	}
+	return NewTTLMapWithOptions(ttl, tickttl)
+}
 
-	go t.cleanup() // Start the cleanup goroutine
+// NewTTLMapWithOptions retains NewTTLMap defaults and supports a bounded cache.
+func NewTTLMapWithOptions(ttl, tickttl time.Duration, options ...Option) *TTLMap {
+	if ttl <= 0 {
+		ttl = DEFAULT_TTL
+	}
+	if tickttl <= 0 {
+		tickttl = DEFAULT_TICKER_TTL
+	}
+	t := &TTLMap{m: make(map[string]item), ttl: ttl, now: time.Now,
+		ticker: time.NewTicker(tickttl), stop: make(chan struct{}), done: make(chan struct{})}
+	for _, option := range options {
+		if option != nil {
+			option(t)
+		}
+	}
+	go t.cleanup()
 	return t
 }
 
-// Put adds or updates an item in the map with an expiration time.
 func (t *TTLMap) Put(key string, ttl time.Duration, value interface{}) {
-	optional := ttl
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
 	if ttl == 0 {
-		optional = t.ttl
+		ttl = t.ttl
 	}
-	expiration := time.Now().Add(optional).UnixMilli()
-	t.m.Store(key, &item{value: value, expiration: expiration})
+	if ttl < 0 {
+		delete(t.m, key)
+		return
+	}
+	if t.maxEntries > 0 {
+		t.expire(now)
+		if _, exists := t.m[key]; !exists && len(t.m) >= t.maxEntries {
+			var oldest string
+			var deadline time.Time
+			for k, v := range t.m {
+				if deadline.IsZero() || v.expiration.Before(deadline) {
+					oldest, deadline = k, v.expiration
+				}
+			}
+			delete(t.m, oldest)
+		}
+	}
+	t.m[key] = item{value: value, expiration: now.Add(ttl)}
 }
 
-// Get how many entries are in the ttlMap
+// Map returns a snapshot of live values, not internal cache entries.
+// Mutable values themselves remain owned by the caller.
 func (t *TTLMap) Map() map[string]interface{} {
-	vals := make(map[string]interface{})
-	t.m.Range(func(k, v interface{}) bool {
-		vals[k.(string)] = v
-		return true
-	})
-	return vals
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.expire(t.now())
+	values := make(map[string]interface{}, len(t.m))
+	for k, v := range t.m {
+		values[k] = v.value
+	}
+	return values
 }
 
-// Get how many entries are in the ttlMap
 func (t *TTLMap) Len() int {
-	var i int
-	t.m.Range(func(k, v interface{}) bool {
-		i++
-		return true
-	})
-	return i
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.expire(t.now())
+	return len(t.m)
 }
 
-// Touch extends the expiration of a live item by the map's TTL, making the
-// TTL behave as an idle timeout ("expires after N of inactivity") for the
-// touched key instead of "expires N after creation". Returns true if the item
-// was live and got extended; false if it was missing or already expired
-// (expired items are deleted lazily, same as Get).
-//
-// It stores a NEW item rather than mutating the old one, so concurrent
-// cleanup/Get readers never observe a half-updated expiration.
-//
-// Maps that must keep absolute expiry (e.g. auth-token maps) simply never
-// call Touch — Get semantics are unchanged.
+// Touch extends a live entry by the default TTL without resurrecting deleted entries.
 func (t *TTLMap) Touch(key string) bool {
-	if v, ok := t.m.Load(key); ok {
-		it := v.(*item)
-		if time.Now().UnixMilli() < it.expiration {
-			t.m.Store(key, &item{value: it.value, expiration: time.Now().Add(t.ttl).UnixMilli()})
-			return true
-		}
-		t.Delete(key) // Delete if expired
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	it, ok := t.m[key]
+	if !ok {
+		return false
 	}
-	return false
+	if !now.Before(it.expiration) {
+		delete(t.m, key)
+		return false
+	}
+	it.expiration = now.Add(t.ttl)
+	t.m[key] = it
+	return true
 }
 
-// Get retrieves an item from the map if it exists and is not expired.
 func (t *TTLMap) Get(key string) (interface{}, bool) {
-	if v, ok := t.m.Load(key); ok {
-		it := v.(*item)
-		if time.Now().UnixMilli() < it.expiration {
-			return it.value, true
-		}
-		t.Delete(key) // Delete if expired
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	it, ok := t.m[key]
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+	if !t.now().Before(it.expiration) {
+		delete(t.m, key)
+		return nil, false
+	}
+	return it.value, true
 }
 
-// Delete removes an item from the map.
-func (t *TTLMap) Delete(key string) {
-	t.m.Delete(key)
+func (t *TTLMap) Delete(key string) { t.mu.Lock(); defer t.mu.Unlock(); delete(t.m, key) }
+
+// expire runs with mu held so cleanup cannot delete a concurrent replacement.
+func (t *TTLMap) expire(now time.Time) {
+	for k, v := range t.m {
+		if !now.Before(v.expiration) {
+			delete(t.m, k)
+		}
+	}
 }
 
-// Cleanup periodically removes expired items from the map.
-// This is the ticker for checking expiration of the map
 func (t *TTLMap) cleanup() {
+	defer close(t.done)
+	defer t.ticker.Stop()
 	for {
 		select {
 		case <-t.ticker.C:
-			now := time.Now().UnixMilli()
-			t.m.Range(func(key, value interface{}) bool {
-				it := value.(*item)
-				if now >= it.expiration {
-					t.Delete(key.(string))
-				}
-				return true // continue iteration
-			})
+			t.mu.Lock()
+			t.expire(t.now())
+			t.mu.Unlock()
 		case <-t.stop:
-			t.ticker.Stop()
 			return
 		}
 	}
 }
 
-// Stop stops the cleanup goroutine.
-func (t *TTLMap) Stop() {
-	close(t.stop)
-}
+// Stop is safe to call repeatedly or concurrently and waits for cleanup to finish.
+// Existing entries can still be accessed; reads continue checking expiration.
+func (t *TTLMap) Stop() { t.stopOnce.Do(func() { close(t.stop) }); <-t.done }
