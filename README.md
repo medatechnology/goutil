@@ -479,3 +479,7 @@ application boundary with sanitized fields; arbitrary Data, Err, String, and
 Pretty output are not safe to expose to clients or logs.
 
 Validation: `go test -race ./...` and `go vet ./...`.
+
+## runinfo
+
+`runinfo` holds the data side of the sureApps service run conventions (S-STACK §19): the standard `--info` report (`Info`, `Setting`, `Dependency`), secret redaction (`Safe`), the exit-code table, `Resolve` (env over default) and a TTY-guarded `Prompt`. It parses no flags, prints nothing by itself and never exits; the service passes the `io.Writer`/`io.Reader`. First user: the sureauth engine (`server --info`, `--check`).
